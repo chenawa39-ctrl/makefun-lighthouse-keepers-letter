@@ -1,31 +1,33 @@
-// A working best-game-01 entry (Node 22, standard library only): the game is this directory's
-// game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
-// modules, no library and no network request), and the program hands it in. It copies game/ and
-// screenshots/ from beside this file to /output and writes /output/dossier.json, the summary the
-// judge reads, with the vendored make.fun library. A starting point, not a winner: Block Dodger, a
-// plain 2D canvas game where a paddle dodges falling blocks and catches coins, with a title screen,
-// score, lives and levels, game over and restart, flat colours and no sound. Build your own game
-// (any genre, any library you vendor under game/, or none), put your 3 or 4 PNG or JPEG screenshots
-// in screenshots/ (the first by name is the cover) and run it.
-//
-// Serve it locally with `node serve.ts`, then open http://localhost:8080.
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// Package The Lighthouse Keeper’s Last Letter for make.fun using Node 22.
+// Set MAKEFUN_OUTPUT_DIR to test packaging locally. Run node serve.ts to preview the game.
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { closeSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
 import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTES, INDEX_HTML_MAX_BYTES, type DossierCaps } from './vendor/makefun-game.ts';
 
+const SCREENSHOT_IMAGE = /\.(?:png|jpe?g)$/i;
+
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
+let screenshots: string[];
+try {
+  screenshots = validateEntry(here);
+} catch (err) {
+  console.error(`entry check: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+}
+
 mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+const outputShots = join(out, 'screenshots');
+mkdirSync(outputShots, { recursive: true });
+for (const name of screenshots) {
+  copyFileSync(join(here, 'screenshots', name), join(outputShots, name));
+}
 
 // The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
 // scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
@@ -49,6 +51,109 @@ try {
   // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
   console.error(refusalReport(out, 'game', caps, err));
   process.exitCode = 1;
+}
+
+function validateEntry(root: string): string[] {
+  const gameDir = join(root, 'game');
+  const indexPath = join(gameDir, 'index.html');
+  if (!lstatSync(indexPath, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error('missing file game/index.html');
+  }
+  const gameFiles = new Set<string>();
+  let totalBytes = 0;
+  for (const entry of readdirSync(gameDir, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const file = join(entry.parentPath, entry.name);
+    gameFiles.add(file);
+    totalBytes += lstatSync(file).size;
+  }
+
+  function checkReference(raw: string) {
+    const reference = raw.trim();
+    if (/^data:/i.test(reference)) return;
+    if (/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(reference)) {
+      throw new Error(`game/index.html references a resource outside game/: ${reference}`);
+    }
+    const pathname = decodeURIComponent(reference.split(/[?#]/, 1)[0]!);
+    const file = resolve(gameDir, pathname.startsWith('/') ? `.${pathname}` : pathname || 'index.html');
+    if (!gameFiles.has(file)) {
+      throw new Error(`missing file referenced by game/index.html: game/${pathname.replace(/^\/+|^\.\//g, '')}`);
+    }
+  }
+
+  const html = readFileSync(indexPath, 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+  // Consume a script's contents with its tag so HTML strings inside scripts aren't treated as tags.
+  const tags = /<script\b((?:[^"'>]|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script\s*>|<link\b((?:[^"'>]|"[^"]*"|'[^']*')*)>/gi;
+  for (const tag of html.matchAll(tags)) {
+    const attrs = tag[1] ?? tag[3]!;
+    const attributes = new Map<string, string>();
+    for (const [, name, doubleQuoted, singleQuoted, unquoted] of attrs.matchAll(/([^\s=/"'<>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g)) {
+      if (!attributes.has(name!.toLowerCase())) {
+        attributes.set(name!.toLowerCase(), doubleQuoted ?? singleQuoted ?? unquoted ?? '');
+      }
+    }
+    const reference = attributes.get(tag[1] === undefined ? 'href' : 'src');
+    if (reference !== undefined) checkReference(reference);
+    if (reference === undefined && attributes.get('type')?.toLowerCase() === 'module') {
+      // The game uses a literal import() to load its module when served over HTTP.
+      for (const [, , specifier] of (tag[2] ?? '').matchAll(/\bimport\s*\(\s*(["'])([^"'\r\n]+)\1\s*\)/g)) {
+        checkReference(specifier!);
+      }
+    }
+  }
+
+  const shotsDir = join(root, 'screenshots');
+  let screenshots: string[] = [];
+  try {
+    if (lstatSync(shotsDir, { throwIfNoEntry: false })?.isDirectory()) {
+      screenshots = readdirSync(shotsDir, { withFileTypes: true })
+        .filter(entry => entry.isFile() && !entry.name.startsWith('.') && SCREENSHOT_IMAGE.test(entry.name))
+        .map(entry => entry.name)
+        .sort();
+    } else {
+      console.warn('entry check: warning: missing directory screenshots/');
+    }
+  } catch (err) {
+    console.warn(`entry check: warning: cannot read screenshots/: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  const presetNames: string[] = [];
+  let presetsComplete = true;
+  function warnPreset(message: string) {
+    presetsComplete = false;
+    console.warn(`entry check: warning: ${message}`);
+  }
+
+  const manifest = join(root, 'shots.json');
+  if (existsSync(manifest)) {
+    let presets: unknown = [];
+    try {
+      presets = JSON.parse(readFileSync(manifest, 'utf8'));
+    } catch (err) {
+      warnPreset(`cannot read shots.json: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (Array.isArray(presets)) {
+      for (const [i, preset] of presets.entries()) {
+        if (typeof preset?.name !== 'string' || !preset.name) {
+          warnPreset(`shots.json preset ${i + 1} is missing a screenshot filename`);
+          continue;
+        }
+        if (!screenshots.includes(preset.name)) {
+          warnPreset(`missing screenshot named by shots.json: screenshots/${preset.name}`);
+        }
+        const query = typeof preset.query === 'string' ? new URLSearchParams(preset.query) : null;
+        presetNames.push(query?.get('shot') || preset.name);
+      }
+    } else {
+      warnPreset('shots.json must contain an array of screenshot presets');
+    }
+  }
+  if (!screenshots.length) console.warn('entry check: warning: screenshots/ contains no PNG or JPEG images');
+  const presets = presetNames.length
+    ? `${presetNames.join('/')} ${presetsComplete ? 'OK' : 'incomplete'}`
+    : presetsComplete ? 'none listed' : 'incomplete';
+  console.log(`entry check: ${gameFiles.size} game files (${totalBytes} bytes), ${screenshots.length} screenshots, presets: ${presets}`);
+  return screenshots;
 }
 
 // ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
